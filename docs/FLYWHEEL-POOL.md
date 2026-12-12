@@ -90,6 +90,12 @@ slower. With 400 ms slots, 216,000 slots is about a day.
 `pipeline_quote` reads the same mint and the clock, so quotes match swaps at any slot as
 long as the quoter's clock is set (`Quoter::set_clock`).
 
+A quote holds for the slot it was simulated in. After a trade the average keeps moving
+toward the pool price for up to `ema_window_slots` slots, so the fee can change between a
+quote and its swap even when nobody else trades. Leave room in `min_amount_out`. On
+devnet, with a 10-slot window, a buy quoted at a 4.99% fee landed at 5%, and the router
+refused it with `InsufficientOutput` because its minimum was the exact quote.
+
 ## Buyback and burn
 
 `burn_share_bps` of every pool fee is spent on burning the token; the rest stays in the
@@ -150,10 +156,46 @@ one slot paying the start fees, fixed schedules, burns on buys (the mint supply 
 exactly the mirror's amount), sells setting tokens aside for the next buy, buys without the
 mint, `burn_pending`, and a pool with no burn share.
 
+## On devnet
+
+The program is deployed at `9wwTpv5D29J4UJ3a8bgfkcTCZpcrqYiuueXnBZ5ZftFF` and registered
+with the router, with [`programs/flywheel-pool/metadata.json`](../programs/flywheel-pool/metadata.json)
+as its metadata. [`scripts/devnet/flywheel-pool.ts`](../scripts/devnet/flywheel-pool.ts)
+creates a test quote token and a 1B token whose mint authority it then revokes, creates and
+funds a pool in one transaction, trades it through the router and burns what is left with
+`burn_pending`. It checks every trade against its own `Trade` event and every change in
+supply against the pool's `total_burned`:
+
+```sh
+(cd sdk/ts && npm ci && npm run build)
+cd scripts/devnet && npm ci
+METADATA_URI=https://…/metadata.json node flywheel-pool.ts
+```
+
+The run on 2026-12-13 made market `FrHgMru8jAiQD86Vz592RDp9BgZTjPJKYJbB74NKSApw`, with the
+demo parameters: buys 5% to 1%, sells 5% to 2%, market cap 125 to 1,250 quote, a 10-slot
+window and half of every fee burned.
+
+| Trade | Fee | Market cap (quote) | Tokens burned |
+|---|---|---|---|
+| Buy, 2 quote | 5% | 125.00 | 384,844.81 in the swap |
+| Sell, 10M tokens | 4.99% | 129.44 | none; 249,500 set aside |
+| Buy, 2 quote | 5% | 126.81 | 628,829.73 in the swap, the sell's included |
+| Buy, 100 quote | 4.98% | 130.74 | 4,972,786.24 in the swap |
+| Buy, 2 quote, after waiting 12 slots | 3.66% | 503.92 | 70,818.40 in the swap |
+| Sell, 10M tokens | 3.97% | 513.78 | none; 198,500 set aside |
+| `burn_pending` | | | 198,500 |
+
+Supply went from 1,000,000,000 to 993,744,220.82 tokens, matching the pool's record.
+`pipeline-check --url devnet --market FrHgMru8jAiQD86Vz592RDp9BgZTjPJKYJbB74NKSApw` passes
+13 checks with no warnings or failures, and skips `exact_out_refund` because the pool is
+exact-in only.
+
 ## Not covered yet
 
 - Token-2022 tokens and quote mints: the code takes either token program, but the tests
   use SPL Token only.
-- Devnet: the program has not been deployed or registered, and `metadata.json` for the
-  SDK's market forms does not exist yet.
+- `init` in the metadata: the pool's address includes `sha256(params)`, which the metadata
+  format's seeds can't describe, so desks can't show a form to create a pool. Pools are
+  created with the SDK, as the devnet script does.
 - No audit.

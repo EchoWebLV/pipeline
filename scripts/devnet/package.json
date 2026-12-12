@@ -4,7 +4,8 @@
     "type": "module",
     "description": "Initialise Pipeline on a cluster and run an end-to-end smoke test",
     "scripts": {
-        "smoke": "node smoke.ts"
+        "smoke": "node smoke.ts",
+        "flywheel-pool": "node flywheel-pool.ts"
     },
     "dependencies": {
         "@pipeline-sol/sdk": "file:../../sdk/ts",

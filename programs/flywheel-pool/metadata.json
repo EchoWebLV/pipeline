@@ -1,0 +1,16 @@
+{
+    "schema": "pipeline-strategy-metadata/1",
+    "name": "Flywheel pool",
+    "description": "A constant-product pool for a token against a quote asset such as SOL or USDC. Buys and sells pay separate fees, and each fee can fall in a straight line as the token's market cap rises, measured on a price averaged over slots. Part of every fee buys the token back from the pool and burns it inside the swap, so no server or keeper is needed. Fees are capped at 10% and fixed when the pool is created. Liquidity can't be withdrawn.",
+    "category": "amm",
+    "tags": [
+        "cpmm",
+        "dynamic-fee",
+        "buyback",
+        "burn"
+    ],
+    "conformance": {
+        "report": "https://gist.githubusercontent.com/EchoWebLV/b8424110c2c993e3ccc35250826b483e/raw/report.json",
+        "sha256": "ea7559cd9d2c98ea11ed5b31853d6144e1bf4a20195fe54d3a4787fc3d19871a"
+    }
+}
