@@ -1,5 +1,6 @@
 //! The flywheel-pool strategy through the router: separate buy and sell fees that move
-//! with the token's average market cap, the fee cap, and creator-only funding.
+//! with the token's average market cap, the fee cap, creator-only funding, and the share
+//! of each fee that buys back and burns the token inside the swap.
 
 mod common;
 
@@ -42,11 +43,12 @@ struct InitParams {
     mcap_start: u64,
     mcap_end: u64,
     ema_window_slots: u64,
+    burn_share_bps: u16,
 }
 
 /// Buys pay 5% falling to 1%, sells 5% falling to 2%, as market cap goes from the
 /// opening 125 quote to 1,250 quote (a 10x). The average closes the gap to a new price
-/// over 10 slots.
+/// over 10 slots. Half of every fee buys back and burns the token.
 fn params(creator: &Pubkey) -> InitParams {
     InitParams {
         creator: creator.to_bytes(),
@@ -61,6 +63,7 @@ fn params(creator: &Pubkey) -> InitParams {
         mcap_start: OPENING_MCAP,
         mcap_end: 10 * OPENING_MCAP,
         ema_window_slots: 10,
+        burn_share_bps: 5_000,
     }
 }
 
@@ -236,6 +239,9 @@ struct PoolState {
     ema_window_slots: u64,
     ema_price: u128,
     ema_slot: u64,
+    burn_share_bps: u16,
+    pending_burn: u64,
+    total_burned: u64,
 }
 
 fn pool_state(env: &Env, m: &Fly) -> PoolState {
@@ -253,6 +259,9 @@ fn pool_state(env: &Env, m: &Fly) -> PoolState {
         ema_window_slots: u64_at(272),
         ema_price: u128::from_le_bytes(data[280..296].try_into().unwrap()),
         ema_slot: u64_at(296),
+        burn_share_bps: u16_at(304),
+        pending_burn: u64_at(306),
+        total_burned: u64_at(314),
     }
 }
 
@@ -429,9 +438,24 @@ fn quoter_for(env: &Env, m: &Fly) -> Quoter {
     quoter
 }
 
-/// The quoter's answer for an exact-in trade, in what the trader keeps: on a sell,
-/// Pipeline's fee comes out of the quote the trader receives.
-fn quoted(env: &Env, m: &Fly, buy: bool, amount: u64) -> u64 {
+/// The strategy accounts a trade needs: the output vault, and on a buy from a pool that
+/// burns, the token mint, writable.
+fn expected_strategy_accounts(env: &Env, m: &Fly, buy: bool) -> Vec<AccountMeta> {
+    if !buy {
+        return vec![AccountMeta::new(m.quote_vault, false)];
+    }
+    let state = pool_state(env, m);
+    let mut accounts = vec![AccountMeta::new(m.token_vault, false)];
+    if state.burn_share_bps > 0 || state.pending_burn > 0 {
+        accounts.push(AccountMeta::new(m.token_mint, false));
+    }
+    accounts
+}
+
+/// The quoter's answer for an exact-in trade, in what the trader keeps (on a sell,
+/// Pipeline's fee comes out of the quote the trader receives), and the strategy
+/// accounts it resolved.
+fn quoted(env: &Env, m: &Fly, buy: bool, amount: u64) -> (u64, Vec<AccountMeta>) {
     let (input_mint, output_mint) = if buy {
         (m.quote_mint, m.token_mint)
     } else {
@@ -450,18 +474,58 @@ fn quoted(env: &Env, m: &Fly, buy: bool, amount: u64) -> u64 {
         MarketView::from_market(m.market, &env.market(&m.market), vec![TOKEN, TOKEN]).unwrap();
     let mut quoter = quoter_for(env, m);
     let resolved = quoter.resolve_accounts(&view, &request, |_, _| {}).unwrap();
-    quoter.quote(&view, &request, &resolved).unwrap().amount_out
+    assert_eq!(resolved, expected_strategy_accounts(env, m, buy));
+    let out = quoter.quote(&view, &request, &resolved).unwrap().amount_out;
+    (out, resolved)
 }
 
-/// Buys with `amount` quote through the router and checks the result against the
-/// mirror and the quoter. Returns the tokens received and the fee paid, in bps.
+/// What a trade sets aside to burn, mirroring the strategy: half the fee (rounded
+/// down) by default; on a buy the pool spends it on its own curve after the trader.
+fn set_aside(state: &PoolState, buy: bool, amount: u64, fee: u64, out: u64) -> (u64, u64) {
+    let burn_fee = (fee as u128 * state.burn_share_bps as u128 / 10_000) as u64;
+    if !buy {
+        return (burn_fee, burn_fee);
+    }
+    let quote_after = (state.quote_reserve + amount - burn_fee) as u128;
+    let token_after = (state.token_reserve - out) as u128;
+    let bought = token_after * burn_fee as u128 / (quote_after + burn_fee as u128);
+    (burn_fee, bought as u64)
+}
+
+/// The token vault holds the reserve, what is set aside, and any donations.
+fn assert_vault_covers_books(env: &Env, m: &Fly) {
+    let state = pool_state(env, m);
+    assert!(env.token_balance(&m.token_vault) >= state.token_reserve + state.pending_burn);
+}
+
+/// Buys with `amount` quote through the router, with the strategy accounts the quoter
+/// resolved, and checks the result against the mirror and the quoter. Returns the
+/// tokens received and the fee paid, in bps.
 fn buy(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
+    let (_, resolved) = quoted(env, m, true, amount);
+    buy_with(env, m, t, amount, resolved)
+}
+
+/// A buy with the given strategy accounts. With the writable token mint among them it
+/// burns everything set aside; without it the burn waits.
+fn buy_with(
+    env: &mut Env,
+    m: &Fly,
+    t: &Trader,
+    amount: u64,
+    strategy_accounts: Vec<AccountMeta>,
+) -> (u64, u16) {
     let (_, fee_bps) = expected_fee(env, m, true);
-    let (quote_reserve, token_reserve) = reserves(env, m);
-    let (_, expected) = price(quote_reserve, token_reserve, amount, fee_bps);
-    assert_eq!(quoted(env, m, true, amount), expected, "quoter on a buy");
+    let state = pool_state(env, m);
+    let supply = token_supply(env, m);
+    let (fee, expected) = price(state.quote_reserve, state.token_reserve, amount, fee_bps);
+    let (_, bought_back) = set_aside(&state, true, amount, fee, expected);
+    assert_eq!(quoted(env, m, true, amount).0, expected, "quoter on a buy");
+
     let before = env.token_balance(&t.token);
-    let accounts = swap_accounts(m, &t.keypair.pubkey(), true, &t.quote, &t.token);
+    let mut accounts = swap_accounts(m, &t.keypair.pubkey(), true, &t.quote, &t.token);
+    let burns = strategy_accounts.contains(&AccountMeta::new(m.token_mint, false));
+    accounts.strategy_accounts = strategy_accounts;
     env.send(
         &[swap_ix(env, m, &accounts, &exact_in(amount, expected))],
         &[&t.keypair],
@@ -469,11 +533,27 @@ fn buy(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
     .expect("buy");
     let got = env.token_balance(&t.token) - before;
     assert_eq!(got, expected, "buy output");
-    // The whole input, fee included, joins the quote reserve.
+
+    // The whole quote input joins the reserve; the trader's tokens and the bought-back
+    // tokens leave it.
+    let after = pool_state(env, m);
     assert_eq!(
-        reserves(env, m),
-        (quote_reserve + amount, token_reserve - expected)
+        (after.quote_reserve, after.token_reserve),
+        (
+            state.quote_reserve + amount,
+            state.token_reserve - expected - bought_back
+        )
     );
+    let waiting = state.pending_burn + bought_back;
+    if burns {
+        assert_eq!(after.pending_burn, 0);
+        assert_eq!(after.total_burned, state.total_burned + waiting);
+        assert_eq!(token_supply(env, m), supply - waiting, "burned");
+    } else {
+        assert_eq!(after.pending_burn, waiting);
+        assert_eq!(token_supply(env, m), supply);
+    }
+    assert_vault_covers_books(env, m);
     (got, fee_bps)
 }
 
@@ -481,10 +561,12 @@ fn buy(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
 /// fee paid, in bps.
 fn sell(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
     let (_, fee_bps) = expected_fee(env, m, false);
-    let (quote_reserve, token_reserve) = reserves(env, m);
-    let (_, out) = price(token_reserve, quote_reserve, amount, fee_bps);
+    let state = pool_state(env, m);
+    let supply = token_supply(env, m);
+    let (fee, out) = price(state.token_reserve, state.quote_reserve, amount, fee_bps);
+    let (burn_fee, _) = set_aside(&state, false, amount, fee, out);
     let kept = out - fees::pipeline_fee(out);
-    assert_eq!(quoted(env, m, false, amount), kept, "quoter on a sell");
+    assert_eq!(quoted(env, m, false, amount).0, kept, "quoter on a sell");
     let before = env.token_balance(&t.quote);
     let accounts = swap_accounts(m, &t.keypair.pubkey(), false, &t.quote, &t.token);
     env.send(
@@ -494,10 +576,19 @@ fn sell(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
     .expect("sell");
     let got = env.token_balance(&t.quote) - before;
     assert_eq!(got, kept, "sell output");
+    // The burn share of the fee leaves the reserve and waits in the vault; a sell never
+    // burns.
+    let after = pool_state(env, m);
     assert_eq!(
-        reserves(env, m),
-        (quote_reserve - out, token_reserve + amount)
+        (after.quote_reserve, after.token_reserve),
+        (
+            state.quote_reserve - out,
+            state.token_reserve + amount - burn_fee
+        )
     );
+    assert_eq!(after.pending_burn, state.pending_burn + burn_fee);
+    assert_eq!(token_supply(env, m), supply);
+    assert_vault_covers_books(env, m);
     (got, fee_bps)
 }
 
@@ -752,4 +843,123 @@ fn tokens_sent_straight_to_a_vault_do_not_move_the_price() {
     let (bought, _) = buy(&mut env, &m, &t, QUOTE_UNIT);
     // A sell credits only what the router sent, not the donation.
     sell(&mut env, &m, &t, bought);
+}
+
+fn burn_pending_ix(m: &Fly) -> Instruction {
+    Instruction::new_with_bytes(
+        FLYWHEEL_PROGRAM_ID,
+        &client::instruction_discriminator("burn_pending"),
+        vec![
+            AccountMeta::new(m.pool, false),
+            AccountMeta::new(m.token_vault, false),
+            AccountMeta::new(m.token_mint, false),
+            AccountMeta::new_readonly(TOKEN, false),
+        ],
+    )
+}
+
+#[test]
+fn a_buy_buys_back_and_burns_inside_the_swap() {
+    let mut env = Env::new();
+    // A fixed 5% buy fee, all of it spent on burning.
+    let m = setup_with(&mut env, |c| InitParams {
+        burn_share_bps: 10_000,
+        ..fixed(c, 500, 500)
+    });
+    let t = trader(&mut env, &m, 100 * QUOTE_UNIT);
+    // `buy` passes the writable token mint the quoter resolved and checks that the
+    // supply fell by exactly what the pool bought back with the 0.5 quote fee.
+    buy(&mut env, &m, &t, 10 * QUOTE_UNIT);
+    let state = pool_state(&env, &m);
+    assert!(state.total_burned > 0);
+    assert_eq!(token_supply(&env, &m), SUPPLY - state.total_burned);
+    assert_eq!(env.token_balance(&m.token_vault), state.token_reserve);
+}
+
+#[test]
+fn sells_set_the_burn_aside_and_the_next_buy_burns_it() {
+    let mut env = Env::new();
+    let m = setup(&mut env);
+    let t = trader(&mut env, &m, 100 * QUOTE_UNIT);
+    let (bought, _) = buy(&mut env, &m, &t, 10 * QUOTE_UNIT);
+    let burned_by_buy = pool_state(&env, &m).total_burned;
+
+    sell(&mut env, &m, &t, bought / 2);
+    sell(&mut env, &m, &t, bought / 4);
+    let waiting = pool_state(&env, &m).pending_burn;
+    assert!(waiting > 0);
+    // The next buy asks for the mint because something is waiting, and burns it all.
+    buy(&mut env, &m, &t, QUOTE_UNIT);
+    let state = pool_state(&env, &m);
+    assert_eq!(state.pending_burn, 0);
+    assert!(state.total_burned > burned_by_buy + waiting);
+    assert_eq!(token_supply(&env, &m), SUPPLY - state.total_burned);
+}
+
+#[test]
+fn a_buy_without_the_mint_trades_and_anyone_can_burn_later() {
+    let mut env = Env::new();
+    let m = setup(&mut env);
+    let t = trader(&mut env, &m, 100 * QUOTE_UNIT);
+    // Only the output vault: no write lock on the mint, so no burn in this swap.
+    buy_with(
+        &mut env,
+        &m,
+        &t,
+        10 * QUOTE_UNIT,
+        vec![AccountMeta::new(m.token_vault, false)],
+    );
+    // A read-only mint doesn't burn either; it is passed on as a hook account.
+    buy_with(
+        &mut env,
+        &m,
+        &t,
+        QUOTE_UNIT,
+        vec![
+            AccountMeta::new(m.token_vault, false),
+            AccountMeta::new_readonly(m.token_mint, false),
+        ],
+    );
+    let waiting = pool_state(&env, &m).pending_burn;
+    assert!(waiting > 0);
+    assert_eq!(token_supply(&env, &m), SUPPLY);
+
+    // `burn_pending` needs no signer beyond the fee payer.
+    env.send(&[burn_pending_ix(&m)], &[]).expect("burn_pending");
+    let state = pool_state(&env, &m);
+    assert_eq!((state.pending_burn, state.total_burned), (0, waiting));
+    assert_eq!(token_supply(&env, &m), SUPPLY - waiting);
+    assert_fails_with(env.send(&[burn_pending_ix(&m)], &[]), "NothingToBurn");
+}
+
+#[test]
+fn a_pool_without_a_burn_share_never_asks_for_the_mint() {
+    let mut env = Env::new();
+    let m = setup_with(&mut env, |c| InitParams {
+        burn_share_bps: 0,
+        ..params(c)
+    });
+    let t = trader(&mut env, &m, 100 * QUOTE_UNIT);
+    // `quoted` checks the resolved accounts: only the output vault.
+    let (bought, _) = buy(&mut env, &m, &t, 10 * QUOTE_UNIT);
+    sell(&mut env, &m, &t, bought);
+    let state = pool_state(&env, &m);
+    assert_eq!((state.pending_burn, state.total_burned), (0, 0));
+    assert_eq!(token_supply(&env, &m), SUPPLY);
+}
+
+#[test]
+fn a_burn_share_above_the_whole_fee_is_refused() {
+    let mut env = Env::new();
+    let failed = try_create(
+        &mut env,
+        |c| InitParams {
+            burn_share_bps: 10_001,
+            ..params(c)
+        },
+        init_data,
+    )
+    .err()
+    .expect("create_market should fail");
+    assert_fails_with(*failed, "BadInitData");
 }

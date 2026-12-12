@@ -18,6 +18,17 @@
 //! transaction, can't change the fee anyone pays in that slot. A schedule with
 //! `start_bps == end_bps` is a fixed fee.
 //!
+//! `burn_share_bps` of every pool fee buys the token back and burns it, inside the swap,
+//! with no keeper. On a buy the fee is quote: the pool spends that share on its own
+//! curve right after the trader's trade and sets the tokens aside. On a sell the fee is
+//! already the token, so that share is set aside as it is. Tokens set aside leave the
+//! reserves at once (the price moves when the fee is taken) and stay in the token vault
+//! until a buy burns them. A buy burns everything set aside when its transaction passes
+//! the token mint, writable, as the second strategy account, which
+//! `pipeline_resolve_accounts` asks for. Sells never burn, because the token vault is
+//! their input vault and Pipeline asks strategies to leave a swap's input there.
+//! Anyone can also burn what is set aside with `burn_pending`.
+//!
 //! The creator funds the pool once with `add_liquidity`. There are no LP shares and no
 //! withdrawal, so the liquidity stays in the pool for good. The pool's address includes a
 //! hash of its parameters, which include the creator, so nobody can take the address of
@@ -33,6 +44,7 @@ use solana_sha256_hasher::hash;
 
 declare_id!("9wwTpv5D29J4UJ3a8bgfkcTCZpcrqYiuueXnBZ5ZftFF");
 
+const BPS: u64 = 10_000;
 /// The highest fee either side may charge: 10%.
 pub const MAX_FEE_BPS: u16 = 1_000;
 /// The longest averaging window: 216,000 slots, about a day at 400 ms a slot.
@@ -79,6 +91,9 @@ pub mod flywheel_pool {
         pool.ema_window_slots = params.ema_window_slots;
         pool.ema_price = 0;
         pool.ema_slot = 0;
+        pool.burn_share_bps = params.burn_share_bps;
+        pool.pending_burn = 0;
+        pool.total_burned = 0;
         pool.bump = ctx.bumps.pool;
         Ok(())
     }
@@ -95,18 +110,26 @@ pub mod flywheel_pool {
         Ok(())
     }
 
-    /// A swap needs one strategy account: the output vault.
+    /// A swap needs the output vault. A buy on a pool that burns also asks for the token
+    /// mint, writable, so the swap can burn.
     pub fn pipeline_resolve_accounts(
         ctx: Context<ReadTrade>,
         request: psi::ResolveRequest,
     ) -> Result<()> {
         let pool = &ctx.accounts.pool;
         let side = Side::of(&request.trade)?;
-        let result = psi::ResolveResult {
-            accounts: vec![psi::AccountRef {
-                address: pool.output_vault(side).to_bytes(),
+        let mut accounts = vec![psi::AccountRef {
+            address: pool.output_vault(side).to_bytes(),
+            writable: true,
+        }];
+        if side == Side::Buy && (pool.burn_share_bps > 0 || pool.pending_burn > 0) {
+            accounts.push(psi::AccountRef {
+                address: pool.token_mint.to_bytes(),
                 writable: true,
-            }],
+            });
+        }
+        let result = psi::ResolveResult {
+            accounts,
             complete: true,
         };
         set_return_data(&borsh_encode(&result)?);
@@ -136,7 +159,8 @@ pub mod flywheel_pool {
         Ok(())
     }
 
-    /// Remaining accounts: the output vault, then any transfer-hook accounts.
+    /// Remaining accounts: the output vault, on a buy optionally the token mint
+    /// (writable, to burn), then any transfer-hook accounts.
     pub fn pipeline_swap<'info>(
         ctx: Context<'info, SwapAccounts<'info>>,
         request: psi::SwapRequest,
@@ -175,7 +199,18 @@ pub mod flywheel_pool {
             pool.output_vault(side),
             FlywheelError::WrongAccount
         );
-        let hook_accounts = &ctx.remaining_accounts[1..];
+        let rest = &ctx.remaining_accounts[1..];
+        let burn_mint = match (side, rest.first()) {
+            (Side::Buy, Some(mint)) if mint.key() == pool.token_mint && mint.is_writable => {
+                Some(mint)
+            }
+            _ => None,
+        };
+        let hook_accounts = if burn_mint.is_some() {
+            &rest[1..]
+        } else {
+            rest
+        };
 
         // Credit what arrived beyond what the vault already accounts for, capped at what
         // the router sent, so tokens sent to the vault earlier count as donations.
@@ -201,7 +236,26 @@ pub mod flywheel_pool {
         }
 
         // Reserves move by the trade itself, never from vault balances.
-        ctx.accounts.pool.apply(side, &trade);
+        ctx.accounts.pool.apply(side, &trade)?;
+
+        if let Some(mint) = burn_mint {
+            let amount = ctx.accounts.pool.pending_burn;
+            if amount > 0 {
+                let pool = &ctx.accounts.pool;
+                let bump = [pool.bump];
+                let seeds = pool.signer_seeds(&bump);
+                burn_checked(
+                    &ctx.accounts.output_token_program.to_account_info(),
+                    output_vault,
+                    mint,
+                    &pool.to_account_info(),
+                    amount,
+                    ctx.accounts.output_mint.decimals,
+                    &[&seeds],
+                )?;
+                ctx.accounts.pool.record_burn(amount)?;
+            }
+        }
         emit!(Trade {
             pool: ctx.accounts.pool.key(),
             buy: side == Side::Buy,
@@ -210,8 +264,29 @@ pub mod flywheel_pool {
             fee_bps: trade.fee_bps,
             fee: trade.fee,
             market_cap: trade.market_cap,
+            set_aside: trade.bought_back,
         });
         Ok(())
+    }
+
+    /// Custom action, open to anyone: burns every token the pool has set aside. Buys
+    /// burn on their own; this is for a pool whose last trades were sells.
+    pub fn burn_pending(ctx: Context<BurnPending>) -> Result<()> {
+        let pool = &ctx.accounts.pool;
+        let amount = pool.pending_burn;
+        require!(amount > 0, FlywheelError::NothingToBurn);
+        let bump = [pool.bump];
+        let seeds = pool.signer_seeds(&bump);
+        burn_checked(
+            &ctx.accounts.token_program.to_account_info(),
+            &ctx.accounts.token_vault.to_account_info(),
+            &ctx.accounts.token_mint.to_account_info(),
+            &pool.to_account_info(),
+            amount,
+            ctx.accounts.token_mint.decimals,
+            &[&seeds],
+        )?;
+        ctx.accounts.pool.record_burn(amount)
     }
 
     /// Custom action: the creator funds the pool, once, with both sides. This sets the
@@ -295,6 +370,9 @@ pub struct InitParams {
     /// Slots for the average price to close the whole gap to a new price. 1 follows the
     /// price of the previous slot.
     pub ema_window_slots: u64,
+    /// Share of every pool fee, in basis points, that buys back and burns the token. The
+    /// rest stays in the reserves.
+    pub burn_share_bps: u16,
 }
 
 /// A fee in basis points of the input that moves in a straight line from `start_bps` to
@@ -357,6 +435,10 @@ impl InitParams {
             (1..=MAX_EMA_WINDOW_SLOTS).contains(&self.ema_window_slots),
             FlywheelError::BadInitData
         );
+        require!(
+            self.burn_share_bps as u64 <= BPS,
+            FlywheelError::BadInitData
+        );
         Ok(())
     }
 }
@@ -384,6 +466,11 @@ pub struct Pool {
     pub ema_price: u128,
     /// The slot the average last moved.
     pub ema_slot: u64,
+    pub burn_share_bps: u16,
+    /// Tokens bought back or taken as fees, out of the reserves, waiting in the token
+    /// vault to be burned.
+    pub pending_burn: u64,
+    pub total_burned: u64,
     pub bump: u8,
 }
 
@@ -415,11 +502,16 @@ pub struct Priced {
     /// Market cap the fee was set from, in quote base units.
     pub market_cap: u128,
     pub fee_bps: u16,
-    /// Pool fee, in the input mint. Stays in the pool.
+    /// Pool fee, in the input mint.
     pub fee: u64,
+    /// The part of `fee` that buys back and burns the token.
+    pub burn_fee: u64,
     /// Input that trades on the curve after the fee.
     pub net_in: u64,
     pub amount_out: u64,
+    /// Tokens this trade sets aside to burn: bought with `burn_fee` on a buy, `burn_fee`
+    /// itself on a sell.
+    pub bought_back: u64,
 }
 
 impl Pool {
@@ -455,9 +547,13 @@ impl Pool {
         }
     }
 
-    /// Everything the input vault holds on the pool's books.
+    /// Everything the input vault holds on the pool's books: the token vault also holds
+    /// the tokens set aside to burn.
     fn accounted(&self, side: Side) -> u64 {
-        self.reserves(side).0
+        match side {
+            Side::Buy => self.quote_reserve,
+            Side::Sell => self.token_reserve.saturating_add(self.pending_burn),
+        }
     }
 
     fn schedule(&self, side: Side) -> FeeSchedule {
@@ -516,32 +612,73 @@ impl Pool {
             .schedule(side)
             .at(market_cap, self.mcap_start, self.mcap_end);
         let fee = fees::ceil_bps(amount_in, fee_bps as u64).ok_or(FlywheelError::MathOverflow)?;
+        // Rounds down; the remainder stays in the reserves.
+        let burn_fee = (fee as u128 * self.burn_share_bps as u128 / BPS as u128) as u64;
         let net_in = amount_in - fee;
+        let amount_out = out_given_in(reserve_in, reserve_out, net_in);
+        let bought_back = match side {
+            // The pool buys on its own curve right after the trader, with the rest of
+            // the fee already in the quote reserve.
+            Side::Buy => {
+                let quote_after = reserve_in
+                    .checked_add(amount_in - burn_fee)
+                    .ok_or(FlywheelError::MathOverflow)?;
+                out_given_in(quote_after, reserve_out - amount_out, burn_fee)
+            }
+            Side::Sell => burn_fee,
+        };
         Ok(Priced {
             market_cap,
             fee_bps,
             fee,
+            burn_fee,
             net_in,
-            amount_out: out_given_in(reserve_in, reserve_out, net_in),
+            amount_out,
+            bought_back,
         })
     }
 
-    /// Moves the reserves by a priced trade. The whole input, fee included, joins the
-    /// input reserve.
-    fn apply(&mut self, side: Side, trade: &Priced) {
-        let (reserve_in, reserve_out) = self.reserves(side);
-        let reserve_in = reserve_in + trade.net_in + trade.fee;
-        let reserve_out = reserve_out - trade.amount_out;
+    /// Moves the reserves by a priced trade and sets its tokens aside to burn. On a buy
+    /// the whole quote input joins the reserve and the trader's tokens and the bought-back
+    /// tokens leave it. On a sell the input minus the burn share joins the reserve.
+    fn apply(&mut self, side: Side, trade: &Priced) -> Result<()> {
+        let input = trade.net_in + trade.fee;
         match side {
             Side::Buy => {
-                self.quote_reserve = reserve_in;
-                self.token_reserve = reserve_out;
+                self.quote_reserve = self
+                    .quote_reserve
+                    .checked_add(input)
+                    .ok_or(FlywheelError::MathOverflow)?;
+                self.token_reserve -= trade.amount_out + trade.bought_back;
             }
             Side::Sell => {
-                self.token_reserve = reserve_in;
-                self.quote_reserve = reserve_out;
+                self.token_reserve = self
+                    .token_reserve
+                    .checked_add(input - trade.burn_fee)
+                    .ok_or(FlywheelError::MathOverflow)?;
+                self.quote_reserve -= trade.amount_out;
             }
         }
+        self.pending_burn = self
+            .pending_burn
+            .checked_add(trade.bought_back)
+            .ok_or(FlywheelError::MathOverflow)?;
+        Ok(())
+    }
+
+    /// Books a burn of `amount` from what is set aside.
+    fn record_burn(&mut self, amount: u64) -> Result<()> {
+        self.pending_burn -= amount;
+        self.total_burned = self
+            .total_burned
+            .checked_add(amount)
+            .ok_or(FlywheelError::MathOverflow)?;
+        emit!(Burned {
+            token_mint: self.token_mint,
+            amount,
+            total_burned: self.total_burned,
+        });
+        Ok(())
     }
 }
 
@@ -661,6 +798,40 @@ fn transfer_checked<'info>(
     Ok(())
 }
 
+/// `burn_checked`, signed by the pool, which owns the vault.
+fn burn_checked<'info>(
+    token_program: &AccountInfo<'info>,
+    account: &AccountInfo<'info>,
+    mint: &AccountInfo<'info>,
+    authority: &AccountInfo<'info>,
+    amount: u64,
+    decimals: u8,
+    signer_seeds: &[&[&[u8]]],
+) -> Result<()> {
+    let mut data = vec![15u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(decimals);
+    invoke_signed(
+        &Instruction {
+            program_id: token_program.key(),
+            accounts: vec![
+                AccountMeta::new(account.key(), false),
+                AccountMeta::new(mint.key(), false),
+                AccountMeta::new_readonly(authority.key(), true),
+            ],
+            data,
+        },
+        &[
+            account.clone(),
+            mint.clone(),
+            authority.clone(),
+            token_program.clone(),
+        ],
+        signer_seeds,
+    )?;
+    Ok(())
+}
+
 /// The parameter hash at the start of the init data, used as a seed.
 fn params_seed(data: &[u8]) -> &[u8] {
     data.get(..32).unwrap_or(&[0; 32])
@@ -675,6 +846,15 @@ pub struct Trade {
     pub fee_bps: u16,
     pub fee: u64,
     pub market_cap: u128,
+    /// Tokens this trade set aside to burn.
+    pub set_aside: u64,
+}
+
+#[event]
+pub struct Burned {
+    pub token_mint: Pubkey,
+    pub amount: u64,
+    pub total_burned: u64,
 }
 
 /// Accounts passed by the router to `pipeline_init_market`: the four fixed accounts,
@@ -799,6 +979,18 @@ pub struct AddLiquidity<'info> {
     pub token_token_program: Interface<'info, TokenInterface>,
 }
 
+#[derive(Accounts)]
+pub struct BurnPending<'info> {
+    #[account(mut, has_one = token_mint, has_one = token_vault)]
+    pub pool: Account<'info, Pool>,
+    /// CHECK: matched against the pool.
+    #[account(mut)]
+    pub token_vault: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub token_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
 #[error_code]
 pub enum FlywheelError {
     #[msg("Init data is not hash ‖ InitParams, or the parameters are invalid")]
@@ -819,6 +1011,8 @@ pub enum FlywheelError {
     OneSidedDeposit,
     #[msg("Arithmetic overflow")]
     MathOverflow,
+    #[msg("No tokens are waiting to be burned")]
+    NothingToBurn,
 }
 
 #[cfg(test)]
