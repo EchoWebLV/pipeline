@@ -8,7 +8,7 @@
 [workspace]
 resolver = "2"
 exclude = ["pipeline-strategy-interface", "pipeline-cpi"]
-members = ["pipeline", "test-strategy-cp", "test-strategy-evil", "test-strategy-script", "test-hook", "test-hook-refill", "example-dca-vault"]
+members = ["pipeline", "test-strategy-cp", "test-strategy-evil", "test-strategy-script", "test-hook", "test-hook-refill", "example-dca-vault", "flywheel-pool"]
 
 [profile.release]
 overflow-checks = true
