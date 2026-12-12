@@ -9,6 +9,15 @@
 //! stays in the pool's reserves. Fees are capped at [`MAX_FEE_BPS`] so a creator can't
 //! publish a pool that is free to buy and impossible to sell.
 //!
+//! Each side's fee can move with the token's market cap: `start_bps` at or below
+//! `mcap_start`, `end_bps` at or above `mcap_end`, and a straight line in between (for
+//! example 5% falling to 1%). Market cap is the token's total supply times a
+//! slot-weighted average of the pool price, kept in the pool. The average moves once per
+//! slot, on the first swap of the slot, toward the price that swap found, by
+//! `elapsed slots / ema_window_slots` of the gap. A pump inside one slot, or inside one
+//! transaction, can't change the fee anyone pays in that slot. A schedule with
+//! `start_bps == end_bps` is a fixed fee.
+//!
 //! The creator funds the pool once with `add_liquidity`. There are no LP shares and no
 //! withdrawal, so the liquidity stays in the pool for good. The pool's address includes a
 //! hash of its parameters, which include the creator, so nobody can take the address of
@@ -26,6 +35,10 @@ declare_id!("9wwTpv5D29J4UJ3a8bgfkcTCZpcrqYiuueXnBZ5ZftFF");
 
 /// The highest fee either side may charge: 10%.
 pub const MAX_FEE_BPS: u16 = 1_000;
+/// The longest averaging window: 216,000 slots, about a day at 400 ms a slot.
+pub const MAX_EMA_WINDOW_SLOTS: u64 = 216_000;
+/// Prices are Q64.64 fixed point: quote base units per token base unit, times 2^64.
+const Q64: u128 = 1 << 64;
 /// Mint indices in the market.
 pub const QUOTE: u8 = 0;
 pub const TOKEN: u8 = 1;
@@ -59,8 +72,13 @@ pub mod flywheel_pool {
         pool.params_hash = data[..32].try_into().unwrap();
         pool.quote_reserve = 0;
         pool.token_reserve = 0;
-        pool.buy_fee_bps = params.buy_fee_bps;
-        pool.sell_fee_bps = params.sell_fee_bps;
+        pool.buy_fee = params.buy_fee;
+        pool.sell_fee = params.sell_fee;
+        pool.mcap_start = params.mcap_start;
+        pool.mcap_end = params.mcap_end;
+        pool.ema_window_slots = params.ema_window_slots;
+        pool.ema_price = 0;
+        pool.ema_slot = 0;
         pool.bump = ctx.bumps.pool;
         Ok(())
     }
@@ -95,9 +113,21 @@ pub mod flywheel_pool {
         Ok(())
     }
 
+    /// Reads the token mint's supply and the clock, as the swap will.
     pub fn pipeline_quote(ctx: Context<ReadTrade>, request: psi::TradeRequest) -> Result<()> {
+        let pool = &ctx.accounts.pool;
         let side = Side::of(&request)?;
-        let trade = ctx.accounts.pool.price(side, request.amount)?;
+        let token_mint = match side {
+            Side::Buy => &ctx.accounts.output_mint,
+            Side::Sell => &ctx.accounts.input_mint,
+        };
+        require_keys_eq!(
+            token_mint.key(),
+            pool.token_mint,
+            FlywheelError::WrongAccount
+        );
+        let supply = mint_supply(&token_mint.to_account_info())?;
+        let trade = pool.price(side, request.amount, supply, Clock::get()?.slot)?;
         let quote = psi::QuoteResult {
             amount_in: request.amount,
             amount_out: trade.amount_out,
@@ -111,13 +141,26 @@ pub mod flywheel_pool {
         ctx: Context<'info, SwapAccounts<'info>>,
         request: psi::SwapRequest,
     ) -> Result<()> {
-        let pool = &ctx.accounts.pool;
         require_keys_eq!(
             ctx.accounts.market_signer.key(),
-            pool.market_signer,
+            ctx.accounts.pool.market_signer,
             FlywheelError::NotPipeline
         );
         let side = Side::of(&request.trade)?;
+        // The first swap of a slot moves the average price; later ones in the slot don't.
+        let slot = Clock::get()?.slot;
+        ctx.accounts.pool.observe(slot);
+        let pool = &ctx.accounts.pool;
+        let token_mint = match side {
+            Side::Buy => &ctx.accounts.output_mint,
+            Side::Sell => &ctx.accounts.input_mint,
+        };
+        require_keys_eq!(
+            token_mint.key(),
+            pool.token_mint,
+            FlywheelError::WrongAccount
+        );
+        let supply = token_mint.supply;
         require_keys_eq!(
             ctx.accounts.input_vault.key(),
             pool.input_vault(side),
@@ -139,7 +182,7 @@ pub mod flywheel_pool {
         let vault_balance = token_balance(&ctx.accounts.input_vault.to_account_info())?;
         let credited =
             psi::credited_input(vault_balance, pool.accounted(side), request.amount_sent);
-        let trade = pool.price(side, credited)?;
+        let trade = pool.price(side, credited, supply, slot)?;
 
         if trade.amount_out > 0 {
             let bump = [pool.bump];
@@ -166,6 +209,7 @@ pub mod flywheel_pool {
             amount_out: trade.amount_out,
             fee_bps: trade.fee_bps,
             fee: trade.fee,
+            market_cap: trade.market_cap,
         });
         Ok(())
     }
@@ -229,6 +273,9 @@ pub mod flywheel_pool {
         let pool = &mut ctx.accounts.pool;
         pool.quote_reserve = arrived[0];
         pool.token_reserve = arrived[1];
+        // The average starts at the opening price.
+        pool.ema_price = pool.spot_price();
+        pool.ema_slot = Clock::get()?.slot;
         Ok(())
     }
 }
@@ -237,10 +284,50 @@ pub mod flywheel_pool {
 pub struct InitParams {
     /// The only account that can fund the pool.
     pub creator: Pubkey,
-    /// Fee on buys (quote in, token out), in basis points of the input.
-    pub buy_fee_bps: u16,
-    /// Fee on sells (token in, quote out), in basis points of the input.
-    pub sell_fee_bps: u16,
+    /// Fee on buys (quote in, token out).
+    pub buy_fee: FeeSchedule,
+    /// Fee on sells (token in, quote out).
+    pub sell_fee: FeeSchedule,
+    /// Market cap, in quote base units, at and below which each side pays `start_bps`.
+    pub mcap_start: u64,
+    /// Market cap, in quote base units, at and above which each side pays `end_bps`.
+    pub mcap_end: u64,
+    /// Slots for the average price to close the whole gap to a new price. 1 follows the
+    /// price of the previous slot.
+    pub ema_window_slots: u64,
+}
+
+/// A fee in basis points of the input that moves in a straight line from `start_bps` to
+/// `end_bps` as market cap goes from `mcap_start` to `mcap_end`.
+#[derive(AnchorSerialize, AnchorDeserialize, InitSpace, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeSchedule {
+    pub start_bps: u16,
+    pub end_bps: u16,
+}
+
+impl FeeSchedule {
+    fn is_fixed(&self) -> bool {
+        self.start_bps == self.end_bps
+    }
+
+    /// The fee at `market_cap`. Between the two levels it rounds toward `start_bps`.
+    pub fn at(&self, market_cap: u128, mcap_start: u64, mcap_end: u64) -> u16 {
+        let (low, high) = (mcap_start as u128, mcap_end as u128);
+        if self.is_fixed() || market_cap <= low {
+            return self.start_bps;
+        }
+        if market_cap >= high {
+            return self.end_bps;
+        }
+        // `span ≤ 10,000` and `market_cap − low < 2^64`, so the product fits.
+        let span = self.start_bps.abs_diff(self.end_bps) as u128;
+        let moved = (span * (market_cap - low) / (high - low)) as u16;
+        if self.end_bps < self.start_bps {
+            self.start_bps - moved
+        } else {
+            self.start_bps + moved
+        }
+    }
 }
 
 impl InitParams {
@@ -257,9 +344,18 @@ impl InitParams {
             self.creator != Pubkey::default(),
             FlywheelError::BadInitData
         );
+        for fee in [self.buy_fee, self.sell_fee] {
+            require!(
+                fee.start_bps <= MAX_FEE_BPS && fee.end_bps <= MAX_FEE_BPS,
+                FlywheelError::FeeTooHigh
+            );
+        }
+        if !(self.buy_fee.is_fixed() && self.sell_fee.is_fixed()) {
+            require!(self.mcap_start < self.mcap_end, FlywheelError::BadInitData);
+        }
         require!(
-            self.buy_fee_bps <= MAX_FEE_BPS && self.sell_fee_bps <= MAX_FEE_BPS,
-            FlywheelError::FeeTooHigh
+            (1..=MAX_EMA_WINDOW_SLOTS).contains(&self.ema_window_slots),
+            FlywheelError::BadInitData
         );
         Ok(())
     }
@@ -279,8 +375,15 @@ pub struct Pool {
     pub params_hash: [u8; 32],
     pub quote_reserve: u64,
     pub token_reserve: u64,
-    pub buy_fee_bps: u16,
-    pub sell_fee_bps: u16,
+    pub buy_fee: FeeSchedule,
+    pub sell_fee: FeeSchedule,
+    pub mcap_start: u64,
+    pub mcap_end: u64,
+    pub ema_window_slots: u64,
+    /// Slot-weighted average price, Q64.64 quote base units per token base unit.
+    pub ema_price: u128,
+    /// The slot the average last moved.
+    pub ema_slot: u64,
     pub bump: u8,
 }
 
@@ -309,6 +412,8 @@ impl Side {
 /// The outcome of a trade, computed the same way for quotes and swaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Priced {
+    /// Market cap the fee was set from, in quote base units.
+    pub market_cap: u128,
     pub fee_bps: u16,
     /// Pool fee, in the input mint. Stays in the pool.
     pub fee: u64,
@@ -355,24 +460,65 @@ impl Pool {
         self.reserves(side).0
     }
 
-    fn fee_bps(&self, side: Side) -> u16 {
+    fn schedule(&self, side: Side) -> FeeSchedule {
         match side {
-            Side::Buy => self.buy_fee_bps,
-            Side::Sell => self.sell_fee_bps,
+            Side::Buy => self.buy_fee,
+            Side::Sell => self.sell_fee,
         }
     }
 
+    /// The pool price now, Q64.64. 0 for an unfunded pool.
+    fn spot_price(&self) -> u128 {
+        if self.token_reserve == 0 {
+            return 0;
+        }
+        // `quote_reserve < 2^64`, so the shift fits.
+        ((self.quote_reserve as u128) << 64) / self.token_reserve as u128
+    }
+
+    /// The average price as the first swap of `slot` would leave it.
+    fn ema_at(&self, slot: u64) -> u128 {
+        if slot <= self.ema_slot || self.token_reserve == 0 {
+            return self.ema_price;
+        }
+        let elapsed = (slot - self.ema_slot).min(self.ema_window_slots) as u128;
+        let window = self.ema_window_slots as u128;
+        let spot = self.spot_price();
+        if spot >= self.ema_price {
+            self.ema_price + mul_div(spot - self.ema_price, elapsed, window).0
+        } else {
+            self.ema_price - mul_div(self.ema_price - spot, elapsed, window).0
+        }
+    }
+
+    /// Moves the average for `slot`. Only the first call in a slot changes it.
+    fn observe(&mut self, slot: u64) {
+        if slot > self.ema_slot && self.token_reserve > 0 {
+            self.ema_price = self.ema_at(slot);
+            self.ema_slot = slot;
+        }
+    }
+
+    /// Market cap at `slot` in quote base units: `supply × average price`.
+    fn market_cap(&self, supply: u64, slot: u64) -> u128 {
+        mul_div(self.ema_at(slot), supply as u128, Q64).0
+    }
+
     /// The single pricing function behind `pipeline_quote` and `pipeline_swap`.
-    fn price(&self, side: Side, amount_in: u64) -> Result<Priced> {
+    fn price(&self, side: Side, amount_in: u64, supply: u64, slot: u64) -> Result<Priced> {
         let (reserve_in, reserve_out) = self.reserves(side);
         require!(
             reserve_in > 0 && reserve_out > 0,
             FlywheelError::InsufficientLiquidity
         );
-        let fee_bps = self.fee_bps(side);
+        let market_cap = self.market_cap(supply, slot);
+        let fee_bps = self
+            .schedule(side)
+            .at(market_cap, self.mcap_start, self.mcap_end);
         let fee = fees::ceil_bps(amount_in, fee_bps as u64).ok_or(FlywheelError::MathOverflow)?;
         let net_in = amount_in - fee;
         Ok(Priced {
+            market_cap,
             fee_bps,
             fee,
             net_in,
@@ -454,6 +600,17 @@ fn borsh_encode<T: AnchorSerialize>(value: &T) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
+/// A mint's supply, from the base layout SPL Token and Token-2022 share.
+fn mint_supply(mint: &AccountInfo) -> Result<u64> {
+    require!(
+        *mint.owner == anchor_spl::token::ID || *mint.owner == anchor_spl::token_2022::ID,
+        FlywheelError::WrongAccount
+    );
+    let data = mint.try_borrow_data()?;
+    require!(data.len() >= 82, FlywheelError::WrongAccount);
+    Ok(u64::from_le_bytes(data[36..44].try_into().unwrap()))
+}
+
 fn token_balance(account: &AccountInfo) -> Result<u64> {
     let data = account.try_borrow_data()?;
     require!(data.len() >= 72, FlywheelError::WrongAccount);
@@ -517,6 +674,7 @@ pub struct Trade {
     pub amount_out: u64,
     pub fee_bps: u16,
     pub fee: u64,
+    pub market_cap: u128,
 }
 
 /// Accounts passed by the router to `pipeline_init_market`: the four fixed accounts,
@@ -666,6 +824,32 @@ pub enum FlywheelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FIVE_TO_ONE: FeeSchedule = FeeSchedule {
+        start_bps: 500,
+        end_bps: 100,
+    };
+
+    #[test]
+    fn fee_moves_in_a_line_between_the_levels() {
+        assert_eq!(FIVE_TO_ONE.at(0, 1_000, 2_000), 500);
+        assert_eq!(FIVE_TO_ONE.at(1_000, 1_000, 2_000), 500);
+        assert_eq!(FIVE_TO_ONE.at(1_500, 1_000, 2_000), 300);
+        // Rounds toward the start: 400 × 1/1000 = 0.4 bps moved.
+        assert_eq!(FIVE_TO_ONE.at(1_001, 1_000, 2_000), 500);
+        assert_eq!(FIVE_TO_ONE.at(2_000, 1_000, 2_000), 100);
+        assert_eq!(FIVE_TO_ONE.at(u128::MAX, 1_000, 2_000), 100);
+        let rising = FeeSchedule {
+            start_bps: 100,
+            end_bps: 300,
+        };
+        assert_eq!(rising.at(1_500, 1_000, 2_000), 200);
+        let fixed = FeeSchedule {
+            start_bps: 250,
+            end_bps: 250,
+        };
+        assert_eq!(fixed.at(u128::MAX, 0, 0), 250);
+    }
 
     #[test]
     fn out_never_empties_the_pool() {

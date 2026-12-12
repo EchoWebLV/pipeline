@@ -1,5 +1,5 @@
-//! The flywheel-pool strategy through the router: separate buy and sell fees, the fee
-//! cap, and creator-only funding.
+//! The flywheel-pool strategy through the router: separate buy and sell fees that move
+//! with the token's average market cap, the fee cap, and creator-only funding.
 
 mod common;
 
@@ -22,19 +22,62 @@ const SUPPLY: u64 = 1_000_000_000 * 1_000_000;
 const QUOTE_LIQUIDITY: u64 = 100 * QUOTE_UNIT;
 const TOKEN_LIQUIDITY: u64 = 800_000_000 * 1_000_000;
 
+/// Market cap at the opening price: 100 quote for 800M of 1B tokens prices the supply
+/// at 125 quote.
+const OPENING_MCAP: u64 = 125 * QUOTE_UNIT;
+
+/// Mirrors the strategy's `FeeSchedule`.
+#[derive(borsh::BorshSerialize, Clone, Copy)]
+struct FeeSchedule {
+    start_bps: u16,
+    end_bps: u16,
+}
+
 /// Mirrors the strategy's `InitParams`.
 #[derive(borsh::BorshSerialize, Clone)]
 struct InitParams {
     creator: [u8; 32],
-    buy_fee_bps: u16,
-    sell_fee_bps: u16,
+    buy_fee: FeeSchedule,
+    sell_fee: FeeSchedule,
+    mcap_start: u64,
+    mcap_end: u64,
+    ema_window_slots: u64,
 }
 
+/// Buys pay 5% falling to 1%, sells 5% falling to 2%, as market cap goes from the
+/// opening 125 quote to 1,250 quote (a 10x). The average closes the gap to a new price
+/// over 10 slots.
 fn params(creator: &Pubkey) -> InitParams {
     InitParams {
         creator: creator.to_bytes(),
-        buy_fee_bps: 500,
-        sell_fee_bps: 200,
+        buy_fee: FeeSchedule {
+            start_bps: 500,
+            end_bps: 100,
+        },
+        sell_fee: FeeSchedule {
+            start_bps: 500,
+            end_bps: 200,
+        },
+        mcap_start: OPENING_MCAP,
+        mcap_end: 10 * OPENING_MCAP,
+        ema_window_slots: 10,
+    }
+}
+
+/// Fixed fees: the market cap levels play no part.
+fn fixed(creator: &Pubkey, buy_bps: u16, sell_bps: u16) -> InitParams {
+    InitParams {
+        buy_fee: FeeSchedule {
+            start_bps: buy_bps,
+            end_bps: buy_bps,
+        },
+        sell_fee: FeeSchedule {
+            start_bps: sell_bps,
+            end_bps: sell_bps,
+        },
+        mcap_start: 0,
+        mcap_end: 0,
+        ..params(creator)
     }
 }
 
@@ -182,12 +225,98 @@ fn setup(env: &mut Env) -> Fly {
     setup_with(env, params)
 }
 
+/// The pool account's trading state.
+struct PoolState {
+    quote_reserve: u64,
+    token_reserve: u64,
+    buy_fee: (u16, u16),
+    sell_fee: (u16, u16),
+    mcap_start: u64,
+    mcap_end: u64,
+    ema_window_slots: u64,
+    ema_price: u128,
+    ema_slot: u64,
+}
+
+fn pool_state(env: &Env, m: &Fly) -> PoolState {
+    let data = env.account_data(&m.pool);
+    let u64_at = |o: usize| u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+    let u16_at = |o: usize| u16::from_le_bytes(data[o..o + 2].try_into().unwrap());
+    // 8 discriminator + 6 pubkeys + the 32-byte parameter hash = 232.
+    PoolState {
+        quote_reserve: u64_at(232),
+        token_reserve: u64_at(240),
+        buy_fee: (u16_at(248), u16_at(250)),
+        sell_fee: (u16_at(252), u16_at(254)),
+        mcap_start: u64_at(256),
+        mcap_end: u64_at(264),
+        ema_window_slots: u64_at(272),
+        ema_price: u128::from_le_bytes(data[280..296].try_into().unwrap()),
+        ema_slot: u64_at(296),
+    }
+}
+
 /// The pool's `(quote_reserve, token_reserve)`.
 fn reserves(env: &Env, m: &Fly) -> (u64, u64) {
-    let data = env.account_data(&m.pool);
-    let at = |o: usize| u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
-    // 8 discriminator + 6 pubkeys + the 32-byte parameter hash = 232.
-    (at(232), at(240))
+    let state = pool_state(env, m);
+    (state.quote_reserve, state.token_reserve)
+}
+
+fn slot(env: &Env) -> u64 {
+    env.svm.get_sysvar::<solana_clock::Clock>().slot
+}
+
+fn warp(env: &mut Env, slots: u64) {
+    let to = slot(env) + slots;
+    env.svm.warp_to_slot(to);
+}
+
+fn token_supply(env: &Env, m: &Fly) -> u64 {
+    let data = env.account_data(&m.token_mint);
+    u64::from_le_bytes(data[36..44].try_into().unwrap())
+}
+
+/// Mirrors the strategy's average price as the next swap in this slot will use it.
+fn expected_ema(state: &PoolState, slot: u64) -> u128 {
+    let ema = state.ema_price;
+    if slot <= state.ema_slot {
+        return ema;
+    }
+    let spot = ((state.quote_reserve as u128) << 64) / state.token_reserve as u128;
+    let elapsed = (slot - state.ema_slot).min(state.ema_window_slots) as u128;
+    let window = state.ema_window_slots as u128;
+    if spot >= ema {
+        ema + (spot - ema) * elapsed / window
+    } else {
+        ema - (ema - spot) * elapsed / window
+    }
+}
+
+/// Mirrors `FeeSchedule::at`.
+fn schedule_at((start, end): (u16, u16), mcap: u128, low: u64, high: u64) -> u16 {
+    if start == end || mcap <= low as u128 {
+        return start;
+    }
+    if mcap >= high as u128 {
+        return end;
+    }
+    let moved = (start.abs_diff(end) as u128 * (mcap - low as u128) / (high - low) as u128) as u16;
+    if end < start {
+        start - moved
+    } else {
+        start + moved
+    }
+}
+
+/// The market cap and fee the next trade on a side pays.
+fn expected_fee(env: &Env, m: &Fly, buy: bool) -> (u128, u16) {
+    let state = pool_state(env, m);
+    let mcap = (expected_ema(&state, slot(env)) * token_supply(env, m) as u128) >> 64;
+    let schedule = if buy { state.buy_fee } else { state.sell_fee };
+    (
+        mcap,
+        schedule_at(schedule, mcap, state.mcap_start, state.mcap_end),
+    )
 }
 
 /// Mirrors the strategy's pricing: the fee rounds up and comes off the input, the rest
@@ -325,8 +454,9 @@ fn quoted(env: &Env, m: &Fly, buy: bool, amount: u64) -> u64 {
 }
 
 /// Buys with `amount` quote through the router and checks the result against the
-/// mirror and the quoter. Returns the tokens received.
-fn buy(env: &mut Env, m: &Fly, t: &Trader, amount: u64, fee_bps: u16) -> u64 {
+/// mirror and the quoter. Returns the tokens received and the fee paid, in bps.
+fn buy(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
+    let (_, fee_bps) = expected_fee(env, m, true);
     let (quote_reserve, token_reserve) = reserves(env, m);
     let (_, expected) = price(quote_reserve, token_reserve, amount, fee_bps);
     assert_eq!(quoted(env, m, true, amount), expected, "quoter on a buy");
@@ -344,11 +474,13 @@ fn buy(env: &mut Env, m: &Fly, t: &Trader, amount: u64, fee_bps: u16) -> u64 {
         reserves(env, m),
         (quote_reserve + amount, token_reserve - expected)
     );
-    got
+    (got, fee_bps)
 }
 
-/// Sells `amount` tokens through the router. Returns the quote the trader keeps.
-fn sell(env: &mut Env, m: &Fly, t: &Trader, amount: u64, fee_bps: u16) -> u64 {
+/// Sells `amount` tokens through the router. Returns the quote the trader keeps and the
+/// fee paid, in bps.
+fn sell(env: &mut Env, m: &Fly, t: &Trader, amount: u64) -> (u64, u16) {
+    let (_, fee_bps) = expected_fee(env, m, false);
     let (quote_reserve, token_reserve) = reserves(env, m);
     let (_, out) = price(token_reserve, quote_reserve, amount, fee_bps);
     let kept = out - fees::pipeline_fee(out);
@@ -366,7 +498,7 @@ fn sell(env: &mut Env, m: &Fly, t: &Trader, amount: u64, fee_bps: u16) -> u64 {
         reserves(env, m),
         (quote_reserve - out, token_reserve + amount)
     );
-    got
+    (got, fee_bps)
 }
 
 // ------------------------------------------------------------------------ tests
@@ -388,39 +520,145 @@ fn market_records_quote_then_token_with_the_quote_as_fee_mint() {
 #[test]
 fn buys_and_sells_pay_their_own_fee() {
     let mut env = Env::new();
-    let m = setup(&mut env);
+    let m = setup_with(&mut env, |c| fixed(c, 500, 200));
     let t = trader(&mut env, &m, 10 * QUOTE_UNIT);
 
-    // 5% on the buy, 2% on the sell (see `params`).
-    let bought = buy(&mut env, &m, &t, QUOTE_UNIT, 500);
+    let (bought, fee) = buy(&mut env, &m, &t, QUOTE_UNIT);
     assert!(bought > 0);
-    sell(&mut env, &m, &t, bought / 2, 200);
+    assert_eq!(fee, 500);
+    assert_eq!(sell(&mut env, &m, &t, bought / 2).1, 200);
 }
 
 #[test]
 fn a_pool_with_one_free_side_trades() {
     let mut env = Env::new();
-    let m = setup_with(&mut env, |c| InitParams {
-        buy_fee_bps: 0,
-        ..params(c)
-    });
+    let m = setup_with(&mut env, |c| fixed(c, 0, 200));
     let t = trader(&mut env, &m, 10 * QUOTE_UNIT);
-    let bought = buy(&mut env, &m, &t, QUOTE_UNIT, 0);
-    sell(&mut env, &m, &t, bought, 200);
+    let (bought, fee) = buy(&mut env, &m, &t, QUOTE_UNIT);
+    assert_eq!(fee, 0);
+    assert_eq!(sell(&mut env, &m, &t, bought).1, 200);
+}
+
+#[test]
+fn the_fee_follows_the_average_market_cap() {
+    let mut env = Env::new();
+    let m = setup(&mut env);
+    let t = trader(&mut env, &m, 1_000 * QUOTE_UNIT);
+    let state = pool_state(&env, &m);
+    assert_eq!(
+        state.ema_price,
+        ((QUOTE_LIQUIDITY as u128) << 64) / TOKEN_LIQUIDITY as u128
+    );
+    assert_eq!(state.ema_slot, slot(&env));
+
+    // At the opening market cap both sides pay their start fee.
+    assert_eq!(
+        expected_fee(&env, &m, true),
+        (OPENING_MCAP as u128 - 1, 500)
+    );
+    assert_eq!(buy(&mut env, &m, &t, QUOTE_UNIT).1, 500);
+
+    // A big buy roughly quadruples the price. The average moves only on the first
+    // swap of a later slot, so the rest of this slot still pays 5%.
+    buy(&mut env, &m, &t, 100 * QUOTE_UNIT);
+    assert_eq!(buy(&mut env, &m, &t, QUOTE_UNIT).1, 500);
+
+    // Three slots on, the average has closed 3/10 of the gap: the fee is between the
+    // two ends. `buy` checks the exact value against the mirror and the quoter.
+    warp(&mut env, 3);
+    let (_, fee) = buy(&mut env, &m, &t, QUOTE_UNIT);
+    assert!(100 < fee && fee < 500, "fee {fee}");
+    let (_, sell_fee) = expected_fee(&env, &m, false);
+    assert!(200 < sell_fee && sell_fee < 500, "sell fee {sell_fee}");
+
+    // Push the price past a 10x and wait out the window: both sides reach their end fee.
+    buy(&mut env, &m, &t, 300 * QUOTE_UNIT);
+    warp(&mut env, 10);
+    let (mcap, _) = expected_fee(&env, &m, true);
+    assert!(mcap >= 10 * OPENING_MCAP as u128, "mcap {mcap}");
+    let (bought, fee) = buy(&mut env, &m, &t, QUOTE_UNIT);
+    assert_eq!(fee, 100);
+    assert_eq!(sell(&mut env, &m, &t, bought).1, 200);
+}
+
+#[test]
+fn a_pump_and_dump_inside_one_slot_pays_the_start_fees() {
+    let mut env = Env::new();
+    let m = setup(&mut env);
+    let t = trader(&mut env, &m, 1_000 * QUOTE_UNIT);
+    // Buy enough to pass the 10x level, then sell it all back in the same slot.
+    let (bought, fee) = buy(&mut env, &m, &t, 300 * QUOTE_UNIT);
+    assert_eq!(fee, 500);
+    assert_eq!(sell(&mut env, &m, &t, bought).1, 500);
+}
+
+#[test]
+fn fixed_fees_ignore_market_cap() {
+    let mut env = Env::new();
+    let m = setup_with(&mut env, |c| fixed(c, 300, 300));
+    let t = trader(&mut env, &m, 1_000 * QUOTE_UNIT);
+    buy(&mut env, &m, &t, 300 * QUOTE_UNIT);
+    warp(&mut env, 100);
+    let (bought, fee) = buy(&mut env, &m, &t, QUOTE_UNIT);
+    assert_eq!(fee, 300);
+    assert_eq!(sell(&mut env, &m, &t, bought).1, 300);
+}
+
+#[test]
+fn bad_schedules_are_refused() {
+    let mut env = Env::new();
+    let refused = |env: &mut Env, p: fn(&Pubkey) -> InitParams, error: &str| {
+        let failed = try_create(env, p, init_data)
+            .err()
+            .expect("create_market should fail");
+        assert_fails_with(*failed, error);
+    };
+    // A moving fee needs a market cap range.
+    refused(
+        &mut env,
+        |c| InitParams {
+            mcap_end: OPENING_MCAP,
+            ..params(c)
+        },
+        "BadInitData",
+    );
+    // The window is at least one slot and at most 216,000.
+    refused(
+        &mut env,
+        |c| InitParams {
+            ema_window_slots: 0,
+            ..params(c)
+        },
+        "BadInitData",
+    );
+    refused(
+        &mut env,
+        |c| InitParams {
+            ema_window_slots: 216_001,
+            ..params(c)
+        },
+        "BadInitData",
+    );
+    // Both ends of a schedule are capped.
+    refused(
+        &mut env,
+        |c| InitParams {
+            sell_fee: FeeSchedule {
+                start_bps: 100,
+                end_bps: 1_001,
+            },
+            ..params(c)
+        },
+        "FeeTooHigh",
+    );
 }
 
 #[test]
 fn fees_above_ten_percent_are_refused() {
     let mut env = Env::new();
     for p in [
-        (|c: &Pubkey| InitParams {
-            sell_fee_bps: 1_001,
-            ..params(c)
-        }) as fn(&Pubkey) -> InitParams,
-        |c| InitParams {
-            buy_fee_bps: 9_900,
-            ..params(c)
-        },
+        (|c: &Pubkey| fixed(c, 500, 1_001)) as fn(&Pubkey) -> InitParams,
+        |c| fixed(c, 9_900, 200),
     ] {
         let failed = try_create(&mut env, p, init_data)
             .err()
@@ -428,16 +666,8 @@ fn fees_above_ten_percent_are_refused() {
         assert_fails_with(*failed, "FeeTooHigh");
     }
     // Exactly 10% is allowed.
-    try_create(
-        &mut env,
-        |c| InitParams {
-            buy_fee_bps: 1_000,
-            sell_fee_bps: 1_000,
-            ..params(c)
-        },
-        init_data,
-    )
-    .unwrap_or_else(|_| panic!("10% is the cap, not over it"));
+    try_create(&mut env, |c| fixed(c, 1_000, 1_000), init_data)
+        .unwrap_or_else(|_| panic!("10% is the cap, not over it"));
 }
 
 #[test]
@@ -519,7 +749,7 @@ fn tokens_sent_straight_to_a_vault_do_not_move_the_price() {
     assert_eq!(reserves(&env, &m), (QUOTE_LIQUIDITY, TOKEN_LIQUIDITY));
 
     let t = trader(&mut env, &m, 10 * QUOTE_UNIT);
-    let bought = buy(&mut env, &m, &t, QUOTE_UNIT, 500);
+    let (bought, _) = buy(&mut env, &m, &t, QUOTE_UNIT);
     // A sell credits only what the router sent, not the donation.
-    sell(&mut env, &m, &t, bought, 200);
+    sell(&mut env, &m, &t, bought);
 }
