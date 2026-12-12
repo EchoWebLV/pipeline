@@ -39,6 +39,7 @@ devnet in a few minutes.
 |---|---|
 | Try it on devnet | [`docs/DEVNET.md`](docs/DEVNET.md) |
 | Build your own AMM or market | [`docs/QUICKSTART.md`](docs/QUICKSTART.md), then [`docs/STRATEGY-GUIDE.md`](docs/STRATEGY-GUIDE.md) |
+| See a pool whose buy and sell fees follow market cap and that burns the token inside the swap | [`docs/FLYWHEEL-POOL.md`](docs/FLYWHEEL-POOL.md) |
 | Build a desk, terminal, bot or chart on top | [`docs/INTEGRATOR-GUIDE.md`](docs/INTEGRATOR-GUIDE.md) |
 | Swap through Pipeline from your own program (a vault, treasury or keeper) | [`docs/CPI-GUIDE.md`](docs/CPI-GUIDE.md) |
 | Use the hosted API (markets, trust flags, quotes, swap transactions, trades, candles, live stream) | [`docs/API.md`](docs/API.md) |
@@ -58,6 +59,7 @@ devnet in a few minutes.
 | `programs/pipeline-strategy-interface` | The strategy interface: types, discriminators, account layouts, fee maths | Apache-2.0 |
 | `programs/pipeline-cpi` | Calling the router from an on-chain program: swaps, routes, results, call depth | Apache-2.0 |
 | `programs/example-dca-vault` | Example: a program-owned DCA vault that swaps through the router with `pipeline-cpi` | Apache-2.0 |
+| `programs/flywheel-pool` | Example strategy: a constant-product pool with separate buy and sell fees that can follow market cap, and a share of each fee that buys back and burns the token inside the swap ([`docs/FLYWHEEL-POOL.md`](docs/FLYWHEEL-POOL.md)) | Apache-2.0 |
 | `crates/pipeline-client` | Rust addresses, instruction builders and account decoders | Apache-2.0 |
 | `crates/pipeline-events` | Event decoding for indexers | Apache-2.0 |
 | `crates/pipeline-quoter` | Quotes any strategy by running its real code in an embedded Solana VM | Apache-2.0 |
