@@ -24,7 +24,8 @@
 //                 (default ~/.config/solana/id.json)
 //   PROGRAM_ID    default: the address in declare_id!
 //   RPC_URL       default https://api.devnet.solana.com
-//   TOKEN_URI     the test token's metadata JSON (default: the demo token's, pinned to IPFS)
+//   TOKEN_URI     the test token's metadata JSON (default: the demo token's). Use a host that
+//                 answers fast: terminals that copy the image give the download a few seconds
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -88,11 +89,13 @@ const SUPPLY = 1_000_000_000n * TOKEN_UNIT;
 const SOL_LIQUIDITY = SOL_UNIT / 20n;
 const TOKEN_LIQUIDITY = 800_000_000n * TOKEN_UNIT;
 
-// The test token's name, symbol and metadata JSON (which links its image).
+// The test token's name, symbol and metadata JSON (which links its image). Both files are
+// served from a commit of a gist, so the links can't change and answer in well under a second.
 const TOKEN_NAME = 'Flywheel Demo';
 const TOKEN_SYMBOL = 'FLY';
 const TOKEN_URI =
-    process.env.TOKEN_URI ?? 'https://gateway.pinata.cloud/ipfs/QmaEYoc1X8wHrHvCsVs56L3cXQUPuBKkv5K7wF1rNCBkiM';
+    process.env.TOKEN_URI ??
+    'https://gist.githubusercontent.com/EchoWebLV/b8424110c2c993e3ccc35250826b483e/raw/404e177da9cec9636a5f9a1b5ef52daf0900d54d/flywheel-demo-token.json';
 
 // The demo pool: buys pay 5% falling to 1% and sells 5% falling to 2% as market cap goes
 // from 0.0625 to 0.625 SOL; half of every fee buys back and burns. The average price closes

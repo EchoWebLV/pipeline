@@ -173,8 +173,8 @@ cd scripts/devnet && npm ci
 METADATA_URI=https://…/metadata.json node flywheel-pool.ts
 ```
 
-The run on 2026-12-14 made market `2qj6QQpM4SMBXg2uDRLhSbrQ5v7ZVT5AEtBRfgewtgCZ` for the
-token `5r2zoALTFe3mi3xcFr1ewNEW53Uy8ZifSJ4PLTynmqtC` (Flywheel Demo, FLY), with the demo
+The run on 2026-12-14 made market `CXLnHyWBXsmE53YHpF7Zgz3xZsvgHdv1gbeRaTxjC6gp` for the
+token `BxNgacbgtRaiEXFT9b671rnCN5Eo9vuXzibzjrRGzcaT` (Flywheel Demo, FLY), with the demo
 parameters: buys 5% to 1%, sells 5% to 2%, market cap 0.0625 to 0.625 SOL, a 10-slot window
 and half of every fee burned. The amounts are small because the devnet faucet gives little
 SOL.
@@ -183,14 +183,14 @@ SOL.
 |---|---|---|---|
 | Buy, 0.001 SOL | 5% | 0.0625 | 384,844.81 in the swap |
 | Sell, 10M tokens | 4.99% | 0.0650 | none; 249,500 set aside |
-| Buy, 0.001 SOL | 5% | 0.0636 | 628,829.72 in the swap, the sell's included |
-| Buy, 0.05 SOL | 4.98% | 0.0659 | 4,972,786.24 in the swap |
-| Buy, 0.001 SOL, after waiting 12 slots | 3.66% | 0.2520 | 70,818.40 in the swap |
+| Buy, 0.001 SOL | 5% | 0.0639 | 628,829.72 in the swap, the sell's included |
+| Buy, 0.05 SOL | 4.99% | 0.0649 | 4,983,023.68 in the swap |
+| Buy, 0.001 SOL, after waiting 12 slots | 3.66% | 0.2519 | 70,820.21 in the swap |
 | Sell, 10M tokens | 3.97% | 0.2569 | none; 198,500 set aside |
 | `burn_pending` | | | 198,500 |
 
-Supply went from 1,000,000,000 to 993,744,220.83 tokens, matching the pool's record.
-`pipeline-check --url devnet --market 2qj6QQpM4SMBXg2uDRLhSbrQ5v7ZVT5AEtBRfgewtgCZ` passes
+Supply went from 1,000,000,000 to 993,733,981.58 tokens, matching the pool's record.
+`pipeline-check --url devnet --market CXLnHyWBXsmE53YHpF7Zgz3xZsvgHdv1gbeRaTxjC6gp` passes
 13 checks with no warnings or failures, and skips `exact_out_refund` because the pool is
 exact-in only.
 
