@@ -3,13 +3,15 @@
 //   1. check the program is deployed and the wallet is its upgrade authority;
 //   2. check the published metadata;
 //   3. register the strategy (0.01 devnet SOL, once) or point it at new metadata;
-//   4. create a test quote token and a test token whose mint authority is then revoked,
-//      so its supply can only fall by burning;
+//   4. wrap devnet SOL to pay with, and create a test token with a name, a symbol and an
+//      image (Metaplex metadata) whose mint authority is then revoked, so its supply can
+//      only fall by burning;
 //   5. create the pool through the router and fund it with the program's add_liquidity;
 //   6. trade through the router: a buy that burns inside the swap, a sell that sets its
 //      burn aside, a buy that burns both, a large buy that lifts the price, then (once the
 //      average price has caught up) a buy and a sell at lower fees;
-//   7. burn what the last sell set aside with burn_pending, which takes no signer.
+//   7. burn what the last sell set aside with burn_pending, which takes no signer;
+//   8. unwrap the SOL that is left, if this run made the wallet's wrapped-SOL account.
 //
 // Every trade is checked against its own Trade event and its quote, and every change in
 // the token's supply against the pool's burn record.
@@ -22,6 +24,7 @@
 //                 (default ~/.config/solana/id.json)
 //   PROGRAM_ID    default: the address in declare_id!
 //   RPC_URL       default https://api.devnet.solana.com
+//   TOKEN_URI     the test token's metadata JSON (default: the demo token's, pinned to IPFS)
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -43,6 +46,7 @@ import {
     getProgramDerivedAddress,
     getSignatureFromTransaction,
     getU16Encoder,
+    getU32Encoder,
     getU64Encoder,
     pipe,
     setTransactionMessageFeePayerSigner,
@@ -54,14 +58,16 @@ import {
     type KeyPairSigner,
     type Signature,
 } from '@solana/kit';
-import { getCreateAccountInstruction } from '@solana-program/system';
+import { getCreateAccountInstruction, getTransferSolInstruction, SYSTEM_PROGRAM_ADDRESS } from '@solana-program/system';
 import {
     AuthorityType,
+    getCloseAccountInstruction,
     getCreateAssociatedTokenIdempotentInstructionAsync,
     getInitializeMint2Instruction,
     getMintSize,
     getMintToInstruction,
     getSetAuthorityInstruction,
+    getSyncNativeInstruction,
     TOKEN_PROGRAM_ADDRESS,
 } from '@solana-program/token';
 import * as pipeline from '@pipeline-sol/sdk';
@@ -69,31 +75,42 @@ import * as pipeline from '@pipeline-sol/sdk';
 const DEFAULT_PROGRAM_ID = '9wwTpv5D29J4UJ3a8bgfkcTCZpcrqYiuueXnBZ5ZftFF';
 const TOKEN = TOKEN_PROGRAM_ADDRESS;
 const COMPUTE_BUDGET = address('ComputeBudget111111111111111111111111111111');
+const TOKEN_METADATA = address('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
 
-// A 9-decimal quote token standing in for SOL, and a 1B token with 6 decimals.
-const QUOTE_UNIT = 1_000_000_000n;
+// The pool is paired with SOL (wrapped SOL, 9 decimals), so wallets and explorers can show
+// prices and market cap in SOL. The token has 6 decimals and a supply of 1B.
+const SOL = pipeline.NATIVE_MINT_ADDRESS;
+const SOL_UNIT = 1_000_000_000n;
 const TOKEN_UNIT = 1_000_000n;
-const QUOTE_MINTED = 1_000n * QUOTE_UNIT;
 const SUPPLY = 1_000_000_000n * TOKEN_UNIT;
-// 100 quote against 800M tokens: a price of 1.25e-7 quote and a market cap of 125 quote.
-const QUOTE_LIQUIDITY = 100n * QUOTE_UNIT;
+// 0.05 SOL against 800M tokens: a price of 6.25e-11 SOL and a market cap of 0.0625 SOL.
+// The amounts are small because the devnet faucet gives little SOL.
+const SOL_LIQUIDITY = SOL_UNIT / 20n;
 const TOKEN_LIQUIDITY = 800_000_000n * TOKEN_UNIT;
 
+// The test token's name, symbol and metadata JSON (which links its image).
+const TOKEN_NAME = 'Flywheel Demo';
+const TOKEN_SYMBOL = 'FLY';
+const TOKEN_URI =
+    process.env.TOKEN_URI ?? 'https://gateway.pinata.cloud/ipfs/QmaEYoc1X8wHrHvCsVs56L3cXQUPuBKkv5K7wF1rNCBkiM';
+
 // The demo pool: buys pay 5% falling to 1% and sells 5% falling to 2% as market cap goes
-// from 125 to 1,250 quote; half of every fee buys back and burns. The average price closes
+// from 0.0625 to 0.625 SOL; half of every fee buys back and burns. The average price closes
 // the gap to a new price in 10 slots, short so the demo can show the fee move.
 const PARAMS = {
     buyFee: { start: 500, end: 100 },
     sellFee: { start: 500, end: 200 },
-    mcapStart: 125n * QUOTE_UNIT,
-    mcapEnd: 1_250n * QUOTE_UNIT,
+    mcapStart: SOL_UNIT / 16n,
+    mcapEnd: (SOL_UNIT * 10n) / 16n,
     emaWindowSlots: 10n,
     burnShareBps: 5_000,
 };
 
-const SMALL_BUY = 2n * QUOTE_UNIT;
-const LARGE_BUY = 100n * QUOTE_UNIT;
+const SMALL_BUY = SOL_UNIT / 1_000n;
+const LARGE_BUY = SOL_UNIT / 20n;
 const SELL = 10_000_000n * TOKEN_UNIT;
+// What the run pays in: the pool's SOL side and its four buys.
+const SOL_NEEDED = SOL_LIQUIDITY + 3n * SMALL_BUY + LARGE_BUY;
 // The fee follows the average price, which keeps moving toward the pool price for a few
 // slots after a trade even when nobody else trades. A quote is for the slot it was
 // simulated in, so the swap leaves 1% of room.
@@ -155,6 +172,7 @@ function concat(...parts: (Uint8Array | ArrayLike<number>)[]): Uint8Array {
 }
 
 const u16 = (value: number) => getU16Encoder().encode(value);
+const u32 = (value: number) => getU32Encoder().encode(value);
 const u64 = (value: bigint) => getU64Encoder().encode(value);
 const key = (value: Address) => getAddressEncoder().encode(value);
 
@@ -307,41 +325,100 @@ async function events(signature: Signature): Promise<{ trades: TradeEvent[]; bur
     fail(`could not read the logs of ${signature}`);
 }
 
-/** A new SPL Token mint with `amount` minted to the wallet; `revoke` then removes its mint authority. */
-async function createTestToken(
-    wallet: KeyPairSigner,
-    label: string,
-    decimals: number,
-    amount: bigint,
-    revoke: boolean,
-) {
+/** Borsh string: a u32 length, then the UTF-8 bytes. */
+function borshString(value: string): Uint8Array {
+    const bytes = new TextEncoder().encode(value);
+    return concat(u32(bytes.length), bytes);
+}
+
+/**
+ * Metaplex Token Metadata's CreateMetadataAccountV3: gives the mint a name, a symbol and a
+ * link to its metadata JSON. The mint authority signs, so this runs before it is revoked.
+ * The metadata is created immutable: nobody can change the name or the image afterwards.
+ */
+async function createMetadataInstruction(wallet: KeyPairSigner, mint: Address): Promise<Instruction> {
+    const [metadata] = await getProgramDerivedAddress({
+        programAddress: TOKEN_METADATA,
+        seeds: ['metadata', key(TOKEN_METADATA), key(mint)],
+    });
+    return {
+        programAddress: TOKEN_METADATA,
+        accounts: [
+            { address: metadata, role: AccountRole.WRITABLE },
+            { address: mint, role: AccountRole.READONLY },
+            { address: wallet.address, role: AccountRole.READONLY_SIGNER }, // mint authority
+            { address: wallet.address, role: AccountRole.WRITABLE_SIGNER }, // payer
+            { address: wallet.address, role: AccountRole.READONLY }, // update authority
+            { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
+        ],
+        data: concat(
+            [33], // CreateMetadataAccountV3
+            borshString(TOKEN_NAME),
+            borshString(TOKEN_SYMBOL),
+            borshString(TOKEN_URI),
+            u16(0), // seller fee
+            [0, 0, 0], // no creators, collection or uses
+            [0], // not mutable
+            [0], // no collection details
+        ),
+    };
+}
+
+/**
+ * A new SPL Token mint with metadata and the whole supply minted to the wallet. Its mint
+ * authority is then revoked, so the supply can only fall.
+ */
+async function createTestToken(wallet: KeyPairSigner) {
     const mint = await generateKeyPairSigner();
     const space = BigInt(getMintSize());
     const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
     const holder = await pipeline.associatedTokenAddress(wallet.address, mint.address, TOKEN);
-    const instructions: Instruction[] = [
-        getCreateAccountInstruction({ payer: wallet, newAccount: mint, lamports: rent, space, programAddress: TOKEN }),
-        getInitializeMint2Instruction({ mint: mint.address, decimals, mintAuthority: wallet.address }),
-        await getCreateAssociatedTokenIdempotentInstructionAsync({
-            payer: wallet,
-            owner: wallet.address,
-            mint: mint.address,
-        }),
-        getMintToInstruction({ mint: mint.address, token: holder, mintAuthority: wallet, amount }),
-    ];
-    if (revoke) {
-        instructions.push(
+    await send(
+        'create token',
+        wallet,
+        [
+            getCreateAccountInstruction({
+                payer: wallet,
+                newAccount: mint,
+                lamports: rent,
+                space,
+                programAddress: TOKEN,
+            }),
+            getInitializeMint2Instruction({ mint: mint.address, decimals: 6, mintAuthority: wallet.address }),
+            await createMetadataInstruction(wallet, mint.address),
+            await getCreateAssociatedTokenIdempotentInstructionAsync({
+                payer: wallet,
+                owner: wallet.address,
+                mint: mint.address,
+            }),
+            getMintToInstruction({ mint: mint.address, token: holder, mintAuthority: wallet, amount: SUPPLY }),
             getSetAuthorityInstruction({
                 owned: mint.address,
                 owner: wallet,
                 authorityType: AuthorityType.MintTokens,
                 newAuthority: null,
             }),
-        );
-    }
-    await send(`create ${label}`, wallet, instructions, [mint]);
-    info(`${label}: ${mint.address}${revoke ? ' (mint authority revoked)' : ''}`);
+        ],
+        [mint],
+    );
+    info(`token: ${mint.address}, "${TOKEN_NAME}" (${TOKEN_SYMBOL}), mint authority revoked`);
+    info(`metadata: ${TOKEN_URI}`);
     return mint.address;
+}
+
+/**
+ * Wraps `amount` SOL into the wallet's wrapped-SOL account, creating the account if needed.
+ * Returns whether this call created it.
+ */
+async function wrapSol(wallet: KeyPairSigner, amount: bigint): Promise<boolean> {
+    const account = await pipeline.associatedTokenAddress(wallet.address, SOL, TOKEN);
+    const created = (await accountData(account)) === null;
+    await send(`wrap ${formatUnits(amount, SOL_UNIT)} SOL`, wallet, [
+        await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: wallet, owner: wallet.address, mint: SOL }),
+        getTransferSolInstruction({ source: wallet, destination: account, amount }),
+        getSyncNativeInstruction({ account }),
+    ]);
+    return created;
 }
 
 function formatUnits(amount: bigint, unit: bigint): string {
@@ -400,9 +477,10 @@ async function main() {
         info('already registered with this metadata URI');
     }
 
-    step('4. Creating a test quote token and a test token');
-    const quoteMint = await createTestToken(wallet, 'quote token', 9, QUOTE_MINTED, false);
-    const tokenMint = await createTestToken(wallet, 'token', 6, SUPPLY, true);
+    step('4. Wrapping SOL and creating a test token');
+    const quoteMint = SOL;
+    const madeSolAccount = await wrapSol(wallet, SOL_NEEDED);
+    const tokenMint = await createTestToken(wallet);
 
     step('5. Creating the pool through the router and funding it');
     const data = initData(wallet.address);
@@ -450,7 +528,7 @@ async function main() {
             { address: TOKEN, role: AccountRole.READONLY },
             { address: TOKEN, role: AccountRole.READONLY },
         ],
-        data: concat(anchorDiscriminator('global:add_liquidity'), u64(QUOTE_LIQUIDITY), u64(TOKEN_LIQUIDITY)),
+        data: concat(anchorDiscriminator('global:add_liquidity'), u64(SOL_LIQUIDITY), u64(TOKEN_LIQUIDITY)),
     };
     // The guide's advice: fund the pool in the transaction that creates it.
     await send('create_market + init_fee_account x2 + add_liquidity', wallet, [...listing, addLiquidity]);
@@ -459,12 +537,12 @@ async function main() {
     if (!market) fail(`the router has no market at ${marketAddress}`);
     const view = pipeline.marketViewFromMarket(marketAddress, market, [TOKEN, TOKEN]);
     if (view.mints[0] !== quoteMint || view.mints[1] !== tokenMint || view.feeMint !== quoteMint) {
-        fail('the market should record the quote token first, the token second, and the quote token as its fee mint');
+        fail('the market should record SOL first, the token second, and SOL as its fee mint');
     }
     info(`market ${marketAddress} (${explorer('address', marketAddress)})`);
     info(`pool   ${pool}`);
     info(
-        `funded with ${formatUnits(QUOTE_LIQUIDITY, QUOTE_UNIT)} quote and ${formatUnits(TOKEN_LIQUIDITY, TOKEN_UNIT)} tokens`,
+        `funded with ${formatUnits(SOL_LIQUIDITY, SOL_UNIT)} SOL and ${formatUnits(TOKEN_LIQUIDITY, TOKEN_UNIT)} tokens`,
     );
 
     const simulation = { commitment: 'confirmed' } as const;
@@ -539,11 +617,11 @@ async function main() {
                 `${label}: supply fell by ${burned} but the pool recorded ${poolAfter.totalBurned - poolBefore.totalBurned}`,
             );
         }
-        const [inUnit, outUnit] = buy ? [QUOTE_UNIT, TOKEN_UNIT] : [TOKEN_UNIT, QUOTE_UNIT];
+        const [inUnit, outUnit] = buy ? [SOL_UNIT, TOKEN_UNIT] : [TOKEN_UNIT, SOL_UNIT];
         const quoted = received === kept ? 'as quoted' : `quoted ${formatUnits(kept, outUnit)}`;
         info(
             `${formatUnits(amountIn, inUnit)} in, ${formatUnits(received, outUnit)} out (${quoted}), ` +
-                `fee ${event.feeBps / 100}% at a market cap of ${formatUnits(event.marketCap, QUOTE_UNIT)} quote`,
+                `fee ${event.feeBps / 100}% at a market cap of ${formatUnits(event.marketCap, SOL_UNIT)} SOL`,
         );
         info(
             `burned ${formatUnits(burned, TOKEN_UNIT)} tokens in this swap, ` +
@@ -586,6 +664,19 @@ async function main() {
     }
     const final = await poolState(pool);
     info(`burned ${formatUnits(pending, TOKEN_UNIT)} tokens; nothing is pending now (${final.pendingBurn})`);
+
+    step('8. Unwrapping the SOL that is left');
+    const left = await tokenBalance(walletQuote);
+    if (madeSolAccount) {
+        await send('close the wrapped-SOL account', wallet, [
+            getCloseAccountInstruction({ account: walletQuote, destination: wallet.address, owner: wallet }),
+        ]);
+        info(`${formatUnits(left, SOL_UNIT)} SOL is back in the wallet`);
+    } else {
+        info(
+            `the wallet already had a wrapped-SOL account, so it is left open with ${formatUnits(left, SOL_UNIT)} SOL`,
+        );
+    }
 
     step('Done');
     info(`token supply: ${formatUnits(SUPPLY, TOKEN_UNIT)} at the start, ${formatUnits(supplyAfter, TOKEN_UNIT)} now`);
